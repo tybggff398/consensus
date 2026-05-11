@@ -470,3 +470,153 @@ async def health():
         "tiebreaker_ready": tiebreaker._ready,
         "confidence_weights": WEIGHTS,
     }
+
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+@app.get("/.well-known/agent-card.json")
+async def agent_card(request: Request):
+    base_url = str(request.base_url).rstrip("/").replace("http://", "https://")
+    return JSONResponse({
+        "name": "MediTwin Consensus + Escalation Agent",
+        "description": (
+            "Cross-agent conflict resolution and confidence aggregation agent for MediTwin AI. "
+            "Collects outputs from the Diagnosis, Lab Analysis, Imaging Triage, and Drug Safety "
+            "agents, runs deterministic conflict detection across three conflict types "
+            "(diagnosis_lab_mismatch, imaging_clinical_dissociation, treatment_contraindicated), "
+            "and routes to one of three outcomes: FULL_CONSENSUS (no conflicts), "
+            "CONFLICT_RESOLVED (tiebreaker RAG resolves the highest-severity conflict), or "
+            "ESCALATION_REQUIRED (human review flagged with priority + recommended actions). "
+            "Computes a weighted aggregate confidence score (Diagnosis 35%, Lab 30%, Imaging 25%, "
+            "Tiebreaker bonus 5%, capped at 0.99). Operates as both a LangGraph conditional node "
+            "inside the orchestrator's StateGraph and as a standalone REST microservice at "
+            "POST /consensus. Outputs ConsensusOutput for the Explanation Agent."
+        ),
+        "version": "1.0.0",
+        "url": base_url,
+        "provider": {
+            "organization": "MediTwin AI",
+            "name": "Tayyab Hussain",
+            "url": "https://github.com/hssn5667/consensus-agent"
+        },
+        "supportedInterfaces": [
+            {
+                "url": f"{base_url}/consensus",
+                "protocolBinding": "HTTP+JSON",
+                "protocolVersion": "1.0",
+                "description": (
+                    "Blocking consensus — runs the full conflict detection + routing + confidence "
+                    "aggregation pipeline and returns a complete ConsensusResponse."
+                )
+            },
+            {
+                "url": f"{base_url}/stream",
+                "protocolBinding": "HTTP+SSE",
+                "protocolVersion": "1.0",
+                "description": (
+                    "SSE streaming consensus — emits status/result/complete events in real time "
+                    "as each pipeline step (conflict detection, routing, tiebreaker, scoring) "
+                    "completes."
+                )
+            }
+        ],
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+            "conflictDetection": True,
+            "tiebreakerRag": True,
+            "humanEscalation": True,
+            "aggregateConfidence": True,
+            "langgraphNode": True
+        },
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json", "text/event-stream"],
+        "skills": [
+            {
+                "id": "run_consensus",
+                "name": "Run Consensus + Escalation (Blocking)",
+                "description": (
+                    "Full 5-step consensus pipeline: (1) conflict detection — pure Python "
+                    "deterministic rules check all pairwise agent outputs for "
+                    "diagnosis_lab_mismatch (lab confidence boost vs diagnosis confidence "
+                    "delta), imaging_clinical_dissociation (imaging prediction vs diagnosis "
+                    "ICD-10 code relevance), and treatment_contraindicated (drug safety flags "
+                    "from Drug Safety Agent); (2) route — no_conflict → skip, resolve → run "
+                    "tiebreaker RAG on highest-severity conflict, escalate → flag for human "
+                    "review; (3) tiebreaker RAG — ChromaDB retrieval to find guideline "
+                    "consensus for conflicting diagnoses, returns resolved_diagnosis + "
+                    "reasoning; (4) confidence aggregation — weighted score across Diagnosis "
+                    "(0.35), Lab (0.30), Imaging (0.25) with tiebreaker bonus (0.05), imaging "
+                    "penalty only when clinically relevant, capped at 0.99; (5) build "
+                    "ConsensusOutput — status, final diagnosis, aggregate confidence, all "
+                    "conflicts with both-agent details, escalation flag with priority + "
+                    "recommended actions, and human-readable summary."
+                ),
+                "tags": ["conflict-detection", "tiebreaker", "rag", "chromadb", "escalation",
+                         "confidence", "diagnosis", "lab", "imaging", "drug-safety"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
+            },
+            {
+                "id": "stream_consensus",
+                "name": "Stream Consensus (SSE)",
+                "description": (
+                    "SSE streaming variant of run_consensus. Emits ordered events: status "
+                    "(conflict detection, routing, tiebreaker, scoring), result (per-step "
+                    "output summary), and a final complete event containing the full "
+                    "ConsensusResponse with all conflicts and the escalation flag."
+                ),
+                "tags": ["sse", "streaming", "consensus", "real-time"],
+                "inputModes": ["application/json"],
+                "outputModes": ["text/event-stream"]
+            }
+        ],
+        "consensusConfig": {
+            "conflictTypes": [
+                {
+                    "id": "diagnosis_lab_mismatch",
+                    "description": "Lab confidence boost is too low or contradicts the top diagnosis confidence",
+                    "severity": "MODERATE"
+                },
+                {
+                    "id": "imaging_clinical_dissociation",
+                    "description": "CNN imaging prediction contradicts the top diagnosis for a respiratory ICD code",
+                    "severity": "HIGH"
+                },
+                {
+                    "id": "treatment_contraindicated",
+                    "description": "Drug Safety Agent flags a CRITICAL allergy or drug-drug interaction",
+                    "severity": "HIGH"
+                }
+            ],
+            "routingOptions": {
+                "no_conflict":  "FULL_CONSENSUS — all agents agree, aggregate confidence computed",
+                "resolve":      "CONFLICT_RESOLVED — tiebreaker RAG resolves highest-severity conflict",
+                "escalate":     "ESCALATION_REQUIRED — human review flagged with priority + recommended actions"
+            },
+            "confidenceWeights": {
+                "diagnosis_agent":  0.35,
+                "lab_agent":        0.30,
+                "imaging_agent":    0.25,
+                "tiebreaker_bonus": 0.05,
+                "cap":              0.99,
+                "floor":            0.30
+            },
+            "tiebreakerConfig": {
+                "method": "ChromaDB RAG retrieval",
+                "collection": "medical_knowledge",
+                "fallback": "Conservative escalation to ESCALATION_REQUIRED if ChromaDB unavailable"
+            },
+            "dualModeArchitecture": {
+                "langgraphNode": "consensus_node() — called inside orchestrator StateGraph, routes to explanation or escalation",
+                "restEndpoint": "POST /consensus — standalone HTTP microservice for direct calls"
+            },
+            "escalationPriorities": {
+                "URGENT":   "At least one HIGH-severity conflict (imaging dissociation or treatment contraindicated)",
+                "MODERATE": "Only MODERATE-severity conflicts (diagnosis-lab mismatch)"
+            }
+        }
+    })
+
